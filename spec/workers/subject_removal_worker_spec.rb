@@ -60,8 +60,17 @@ RSpec.describe SubjectRemovalWorker do
     expect(remover).not_to receive(:cleanup)
   end
 
-  it 'allows an explicit hard deletion when orphan cleanup is disabled' do
+  it 'does not start hard deletion when the kill switch is disabled' do
     Flipper.disable(feature_name)
+    allow(Subjects::Remover).to receive(:new)
+
+    subject_remover.perform(subject_id, nil, true)
+
+    expect(Subjects::Remover).not_to have_received(:new)
+  end
+
+  it 'allows an explicit hard deletion when the kill switch is enabled' do
+    Flipper.enable(feature_name)
     allow(Subjects::Remover).to receive(:new).with(subject_id, nil, nil).and_return(remover)
     allow(remover).to receive(:cleanup)
 

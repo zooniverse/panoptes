@@ -47,12 +47,10 @@ module Subjects
     private
 
     def remove_used_subject_links
-      delete_subject_rows(:classification_subjects)
-      delete_subject_rows(:recents_old) if Subject.connection.data_source_exists?(:recents_old)
-      Recent.where(subject_id: subject_id).delete_all
+      remove_classification_links
+      orphan_subject.recents.delete_all
       remove_collection_links
       Workflow.where(tutorial_subject_id: subject_id).update_all(tutorial_subject_id: nil, updated_at: Time.current)
-      clear_gold_standard_subject
     end
 
     def remove_collection_links
@@ -60,25 +58,14 @@ module Subjects
       orphan_subject.collections_subjects.find_each(&:destroy!)
     end
 
-    def clear_gold_standard_subject
-      connection = Subject.connection
-      connection.execute <<-SQL.squish
-        UPDATE gold_standard_annotations
-        SET subject_id = NULL, updated_at = CURRENT_TIMESTAMP
-        WHERE subject_id = #{connection.quote(subject_id)}
-      SQL
-    end
-
-    def delete_subject_rows(table_name)
-      connection = Subject.connection
-      connection.execute <<-SQL.squish
-        DELETE FROM #{connection.quote_table_name(table_name)}
-        WHERE subject_id = #{connection.quote(subject_id)}
-      SQL
+    def remove_classification_links
+      Classification.joins(:subjects).where(subjects: { id: subject_id }).find_each do |classification|
+        classification.subjects.delete(orphan_subject)
+      end
     end
 
     def destroy_subject_media
-      # Run existing Medium callbacks only after subject deletion commits.
+      # Run those callbacks only after subject deletion commits, including attached images.
       # The polymorphic link also lets retries find media after the subject is gone.
       Medium.where(linked_type: 'Subject', linked_id: subject_id).find_each(&:destroy!)
       true

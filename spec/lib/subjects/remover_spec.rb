@@ -29,18 +29,22 @@ RSpec.describe Subjects::Remover do
         remover.cleanup(hard_delete: true)
       end
 
-      it 'removes the subject and its dependent links' do
+      it 'removes the subject' do
         expect(Subject.where(id: subject_record.id)).not_to exist
+      end
+
+      it 'removes subject memberships, workflow counts and recent activity' do
         expect(SetMemberSubject.where(subject_id: subject_record.id)).not_to exist
         expect(SubjectWorkflowStatus.where(id: linked_sws.id)).not_to exist
         expect(Recent.where(id: recent.id)).not_to exist
       end
 
-      it 'preserves classifications and collections with updated membership' do
+      it 'preserves classifications without the deleted subject link' do
         expect(classification.reload.subjects).to be_empty
-        expect(collection.reload.subjects).to be_empty
-        expect(collection.subjects_count).to eq(0)
-        expect(collection.default_subject_id).to be_nil
+      end
+
+      it 'preserves the collection with its membership, counter and cover updated' do
+        expect(collection.reload).to have_attributes(subject_ids: [], subjects_count: 0, default_subject_id: nil)
       end
     end
 
@@ -61,11 +65,14 @@ RSpec.describe Subjects::Remover do
       collection = create(:collection, subjects: [subject_record])
       tutorial_workflow = create(:workflow, tutorial_subject: subject_record)
       allow(Subject).to receive(:find_by).with(id: subject_record.id).and_return(subject_record)
-      allow(subject_record).to receive(:delete).and_raise(ActiveRecord::StatementInvalid)
+      allow(subject_record).to receive(:delete).and_wrap_original do |original|
+        original.call
+        raise ActiveRecord::StatementInvalid
+      end
 
       expect { remover.cleanup(hard_delete: true) }.to raise_error(ActiveRecord::StatementInvalid)
 
-      expect([subject_record.reload, location.reload]).to all(be_persisted)
+      expect([Subject.find(subject_record.id), location.reload]).to all(be_persisted)
       expect(collection.reload.subjects).to include(subject_record)
       expect(tutorial_workflow.reload.tutorial_subject_id).to eq(subject_record.id)
       expect(MediumRemovalWorker.jobs).to be_empty
@@ -86,6 +93,23 @@ RSpec.describe Subjects::Remover do
       expect(MediumRemovalWorker.jobs.last['args'].first).to eq(location.src)
     end
 
+    it 'retries remaining media without repeating a successful enqueue' do
+      first = create(:medium, linked: subject_record)
+      second = create(:medium, linked: subject_record, type: 'subject_attached_image')
+      allow(MediumRemovalWorker).to receive(:perform_async).and_call_original
+      allow(MediumRemovalWorker).to receive(:perform_async).with(second.src, anything).and_raise(Timeout::Error)
+
+      expect { remover.cleanup(hard_delete: true) }.to raise_error(Timeout::Error)
+      expect(Subject.where(id: subject_record.id)).not_to exist
+      expect(Medium.where(id: first.id)).not_to exist
+
+      allow(MediumRemovalWorker).to receive(:perform_async).with(second.src, anything).and_call_original
+      remover.cleanup(hard_delete: true)
+
+      expect(Medium.where(id: second.id)).not_to exist
+      expect(MediumRemovalWorker.jobs.map { |job| job['args'].first }).to match_array([first.src, second.src])
+    end
+
     it 'clears tutorial references while preserving the workflow' do
       tutorial_workflow = create(:workflow, tutorial_subject: subject_record)
 
@@ -95,36 +119,43 @@ RSpec.describe Subjects::Remover do
       expect(Subject.where(id: subject_record.id)).not_to exist
     end
 
-    it 'clears gold-standard references while preserving annotation data' do
-      connection = Subject.connection
-      annotation_id = connection.select_value <<-SQL.squish
-        INSERT INTO gold_standard_annotations (subject_id, annotations, metadata, created_at, updated_at)
-        VALUES (#{connection.quote(subject_record.id)}, '{"answer":42}', '{}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-        RETURNING id
-      SQL
+    context 'with historical gold-standard annotations' do
+      let!(:annotation) { create(:gold_standard_annotation, subject: subject_record) }
+      let!(:location) { create(:medium, linked: subject_record) }
 
-      remover.cleanup(hard_delete: true)
+      it 'does not rewrite historical annotations to force deletion' do
+        original_attributes = annotation.reload.attributes
 
-      annotation = connection.select_one("SELECT subject_id, annotations FROM gold_standard_annotations WHERE id = #{connection.quote(annotation_id)}")
-      expect(annotation['subject_id']).to be_nil
-      expect(JSON.parse(annotation['annotations'])).to eq('answer' => 42)
-      expect(Subject.where(id: subject_record.id)).not_to exist
-    end
+        expect { remover.cleanup(hard_delete: true) }.to raise_error(ActiveRecord::InvalidForeignKey)
 
-    it 'removes legacy recents only for the deleted subject' do
-      connection = Subject.connection
-      other_subject = create(:subject)
-      [subject_record.id, other_subject.id].each do |id|
-        connection.execute <<-SQL.squish
-          INSERT INTO recents_old (subject_id, created_at, updated_at)
-          VALUES (#{connection.quote(id)}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-        SQL
+        expect(annotation.reload.attributes).to eq(original_attributes)
       end
 
+      it 'rolls back subject deletion without enqueueing media removal' do
+        expect { remover.cleanup(hard_delete: true) }.to raise_error(ActiveRecord::InvalidForeignKey)
+
+        expect(subject_record.reload).to be_persisted
+        expect(location.reload).to be_persisted
+        expect(MediumRemovalWorker.jobs).to be_empty
+      end
+
+      it 'restores classification links when deletion is blocked' do
+        expect { remover.cleanup(hard_delete: true) }.to raise_error(ActiveRecord::InvalidForeignKey)
+
+        expect(annotation.classification.reload.subjects).to include(subject_record)
+      end
+    end
+
+    it 'removes current recents without changing another subjects activity' do
+      other_subject = create(:subject)
+      classification = create(:classification, subjects: [subject_record, other_subject])
+      recent = create(:recent, subject: subject_record, classification: classification)
+      other_recent = create(:recent, subject: other_subject, classification: classification)
+
       remover.cleanup(hard_delete: true)
 
-      expect(connection.select_value("SELECT COUNT(*) FROM recents_old WHERE subject_id = #{connection.quote(subject_record.id)}").to_i).to eq(0)
-      expect(connection.select_value("SELECT COUNT(*) FROM recents_old WHERE subject_id = #{connection.quote(other_subject.id)}").to_i).to eq(1)
+      expect(Recent.where(id: recent.id)).not_to exist
+      expect(other_recent.reload).to be_persisted
     end
 
     it 'preserves other subjects and their classification, collection, and media links' do
@@ -136,9 +167,7 @@ RSpec.describe Subjects::Remover do
       remover.cleanup(hard_delete: true)
 
       expect(classification.reload.subject_ids).to eq([other_subject.id])
-      expect(collection.reload.subject_ids).to eq([other_subject.id])
-      expect(collection.subjects_count).to eq(1)
-      expect(collection.default_subject_id).to eq(other_subject.id)
+      expect(collection.reload).to have_attributes(subject_ids: [other_subject.id], subjects_count: 1, default_subject_id: other_subject.id)
       expect(other_media.reload).to be_persisted
     end
 

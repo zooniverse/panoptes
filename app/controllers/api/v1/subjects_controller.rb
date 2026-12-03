@@ -166,8 +166,8 @@ class Api::V1::SubjectsController < Api::ApiController
 
   def hard_delete_requested?
     case params[:hard_delete]
-    when nil, false, 'false', '0' then false
-    when true, 'true', '1' then true
+    when nil, false, 'false' then false
+    when true, 'true' then true
     else
       raise Api::UnpermittedParameter, 'hard_delete must be true or false'
     end
