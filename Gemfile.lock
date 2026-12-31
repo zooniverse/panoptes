@@ -337,7 +337,7 @@ GEM
       net-protocol
     netrc (0.11.0)
     newrelic_rpm (8.6.0)
-    nio4r (2.7.5)
+    nio4r (2.8.1)
     nokogiri (1.19.4)
       mini_portile2 (~> 2.8.2)
       racc (~> 1.4)
@@ -367,7 +367,7 @@ GEM
       coderay (~> 1.1)
       method_source (~> 1.0)
     public_suffix (7.0.5)
-    puma (6.4.3)
+    puma (7.2.3)
       nio4r (~> 2.0)
     pundit (2.4.0)
       activesupport (>= 3.0.0)
@@ -618,7 +618,7 @@ DEPENDENCIES
   pg (~> 1.6)
   pg_search
   pry
-  puma (~> 6.4.3)
+  puma (~> 7.2.3)
   pundit (~> 2.4.0)
   rack-attack
   rack-cors (~> 2.0)
